@@ -285,3 +285,46 @@ def test_update_options_only_for_unstarted_queued_tasks(tmp_path, monkeypatch):
     assert manager.engine.calls == [1, 2]
     with pytest.raises(ValueError):
         manager.update_task_options(task["id"], {"mode": "vllm"})
+
+
+def test_bulk_delete_tasks_rejects_running_and_cleans_files(
+    tmp_path, monkeypatch
+):
+    manager = _make_manager(tmp_path, monkeypatch)
+    task1 = _create_task(manager)
+    task2 = _create_task(manager)
+    task3 = _create_task(manager)
+
+    claimed = manager.store.claim_next_queued()
+    assert claimed["id"] == task1["id"]
+    assert manager._process_task(claimed)
+    claimed = manager.store.claim_next_queued()
+    assert claimed["id"] == task2["id"]
+
+    with pytest.raises(ValueError, match="终止"):
+        manager.delete_tasks([task1["id"], task2["id"]])
+    assert manager.get_task(task1["id"])["status"] == "completed"
+    assert manager.get_task(task2["id"])["status"] == "running"
+
+    with pytest.raises(ValueError, match="不存在"):
+        manager.delete_tasks([task1["id"], "missing-task"])
+    assert len(manager.list_tasks()) == 3
+
+    assert manager.cancel_task(task2["id"])["status"] == "cancelling"
+    assert manager._process_task(claimed)
+    assert manager.get_task(task2["id"])["status"] == "cancelled"
+
+    result = manager.delete_tasks([task1["id"], task2["id"], task3["id"]])
+    assert result["success"] is True
+    assert result["deleted_ids"] == [
+        task1["id"],
+        task2["id"],
+        task3["id"],
+    ]
+    assert manager.list_tasks() == []
+    for task in (task1, task2, task3):
+        assert not os.path.exists(task["input_path"])
+        assert not os.path.exists(task["output_dir"])
+        assert not os.path.exists(
+            os.path.join(manager.history_dir, "pages", task["id"])
+        )

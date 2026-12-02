@@ -533,6 +533,64 @@ class TaskStore:
             conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
             return True
 
+    def delete_tasks(self, task_ids: List[str]) -> List[Dict[str, Any]]:
+        """Delete multiple tasks atomically.
+
+        Args:
+            task_ids: IDs of the tasks to delete.
+
+        Returns:
+            The deleted task rows in the requested order.
+
+        Raises:
+            ValueError: If no IDs are supplied, any task is missing, or any
+                task is still running or being cancelled.
+        """
+        unique_ids = list(dict.fromkeys(task_ids))
+        if not unique_ids:
+            raise ValueError("请选择要删除的任务。")
+
+        placeholders = ",".join("?" for _ in unique_ids)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                f"SELECT * FROM tasks WHERE id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            rows_by_id = {row["id"]: row for row in rows}
+            missing_ids = [
+                task_id
+                for task_id in unique_ids
+                if task_id not in rows_by_id
+            ]
+            if missing_ids:
+                raise ValueError("部分任务不存在，请刷新后重试。")
+            if any(
+                row["status"] in ("running", "cancelling")
+                for row in rows
+            ):
+                raise ValueError("请先终止正在运行的任务，再删除。")
+
+            conn.execute(
+                f"DELETE FROM task_pages WHERE task_id IN ({placeholders})",
+                unique_ids,
+            )
+            conn.execute(
+                f"DELETE FROM tasks WHERE id IN ({placeholders})",
+                unique_ids,
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return [
+            self._row_to_task(rows_by_id[task_id])
+            for task_id in unique_ids
+        ]
+
 
 class TaskManager:
     """Single-worker conversion queue with persisted per-page results."""
@@ -767,10 +825,35 @@ class TaskManager:
         if not self.store.delete_task(task_id):
             raise ValueError("任务不存在。")
         self._cancel_events.pop(task_id, None)
+        self._remove_task_files(task)
+        return True
+
+    def delete_tasks(self, task_ids: List[str]) -> Dict[str, Any]:
+        """Delete multiple non-running tasks and their persisted files.
+
+        Args:
+            task_ids: IDs of the tasks to delete.
+
+        Returns:
+            A success payload containing the deleted task IDs.
+
+        Raises:
+            ValueError: If the selection is empty, invalid, or contains an
+                active task.
+        """
+        tasks = self.store.delete_tasks(task_ids)
+        for task in tasks:
+            self._cancel_events.pop(task["id"], None)
+            self._remove_task_files(task)
+        deleted_ids = [task["id"] for task in tasks]
+        logger.info(f"Deleted {len(deleted_ids)} WebUI tasks")
+        return {"success": True, "deleted_ids": deleted_ids}
+
+    def _remove_task_files(self, task: Dict[str, Any]) -> None:
         for path in (
             task.get("input_path"),
             task.get("output_dir"),
-            os.path.join(self.page_root, task_id),
+            os.path.join(self.page_root, task["id"]),
         ):
             if not path:
                 continue
@@ -781,7 +864,6 @@ class TaskManager:
                     os.remove(path)
             except OSError as exc:
                 logger.warning(f"Failed to remove task path {path}: {exc}")
-        return True
 
     def reorder_queued(self, task_ids: List[str]) -> List[Dict[str, Any]]:
         self.store.reorder_queued(task_ids)

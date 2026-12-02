@@ -149,6 +149,10 @@ class TaskReorderParams(BaseModel):
     task_ids: list[str] = Field(default_factory=list)
 
 
+class TaskDeleteParams(BaseModel):
+    task_ids: list[str] = Field(default_factory=list)
+
+
 class TaskOptionsUpdate(BaseModel):
     mode: str = "auto"
     dpi: int = 300
@@ -293,6 +297,15 @@ if _HAS_FASTAPI:
     @app.get("/api/tasks")
     async def api_list_tasks():
         return await run_in_threadpool(_get_task_manager().list_tasks)
+
+    @app.delete("/api/tasks")
+    async def api_delete_tasks(params: TaskDeleteParams):
+        try:
+            return await run_in_threadpool(
+                _get_task_manager().delete_tasks, params.task_ids
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
 
     @app.post("/api/tasks/reorder")
     async def api_reorder_tasks(params: TaskReorderParams):

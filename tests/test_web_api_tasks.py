@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import time
 import zipfile
@@ -185,3 +186,73 @@ def test_task_api_reorder_cancel_and_delete(tmp_path, monkeypatch):
     assert tasks[0]["id"] not in remaining
     assert tasks[1]["id"] in remaining
     assert tasks[2]["id"] in remaining
+
+
+def test_task_api_bulk_delete_rejects_running_tasks(tmp_path, monkeypatch):
+    manager = TaskManager(
+        QueueFakeEngine(),
+        store=TaskStore(str(tmp_path / "history" / "tasks.sqlite3")),
+        input_dir=str(tmp_path / "inputs"),
+        output_dir=str(tmp_path / "outputs"),
+        history_dir=str(tmp_path / "history"),
+    )
+    monkeypatch.setattr(server_mod, "task_manager", manager)
+    monkeypatch.setattr(TaskManager, "start", lambda self: None)
+    monkeypatch.setattr(
+        TaskManager, "_count_pages", staticmethod(lambda *args: 1)
+    )
+    client = TestClient(server_mod.app)
+
+    tasks = []
+    for name in ("1.png", "2.png", "3.png"):
+        response = client.post(
+            "/api/tasks",
+            params={"mode": "no_ocr", "dpi": 150, "max_pages": 10},
+            content=b"image",
+            headers={"X-Filename": name},
+        )
+        assert response.status_code == 200
+        tasks.append(response.json())
+
+    running = manager.store.claim_next_queued()
+    assert running["id"] == tasks[0]["id"]
+    blocked = client.request(
+        "DELETE",
+        "/api/tasks",
+        content=json.dumps(
+            {"task_ids": [tasks[0]["id"], tasks[1]["id"]]}
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+    assert blocked.status_code == 409
+    assert "终止" in blocked.json()["error"]
+    assert len(client.get("/api/tasks").json()) == 3
+
+    manager.store.mark_cancelled(tasks[0]["id"])
+    deleted = client.request(
+        "DELETE",
+        "/api/tasks",
+        content=json.dumps(
+            {"task_ids": [tasks[0]["id"], tasks[1]["id"]]}
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["success"] is True
+    assert deleted.json()["deleted_ids"] == [
+        tasks[0]["id"],
+        tasks[1]["id"],
+    ]
+    remaining = [task["id"] for task in client.get("/api/tasks").json()]
+    assert remaining == [tasks[2]["id"]]
+
+
+def test_viewer_ui_has_batch_upload_and_delete_controls():
+    client = TestClient(server_mod.app)
+    html = client.get("/").text
+    assert "multiple hidden" in html
+    assert 'id="select-all-tasks"' in html
+    assert 'id="delete-selected"' in html
+    assert 'id="batch-status"' in html
+    assert "async function startFiles" in html
+    assert "isTaskSelectable" in html

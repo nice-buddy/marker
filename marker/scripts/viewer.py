@@ -884,6 +884,26 @@ def make_handler(engine: ViewerEngine):
 
         def do_DELETE(self):
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/tasks":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                try:
+                    params = json.loads(body or b"{}")
+                    result = get_task_manager().delete_tasks(
+                        params.get("task_ids", [])
+                    )
+                    self._send(
+                        200,
+                        json.dumps(result, ensure_ascii=False).encode("utf-8"),
+                    )
+                except Exception as exc:
+                    self._send(
+                        409,
+                        json.dumps(
+                            {"error": str(exc)}, ensure_ascii=False
+                        ).encode("utf-8"),
+                    )
+                return
             match = re.fullmatch(r"/api/tasks/([^/]+)", parsed.path)
             if not match:
                 return self._send(404, b"not found", "text/plain")
@@ -966,8 +986,12 @@ main{padding:24px;display:flex;flex-direction:column;gap:24px;min-width:0}
 /* drop zone */
 #drop{border:1px dashed var(--rule-strong);border-radius:10px;padding:18px 14px;text-align:center;cursor:pointer;background:var(--surface);transition:border-color var(--ease) .12s,background .12s}
 #drop:hover,#drop.over{border-color:var(--accent);background:var(--accent-soft)}
+#drop.busy{opacity:.65;cursor:wait}
 #drop b{display:block;font-weight:500;margin-bottom:2px}#drop span{color:var(--ink-3);font-size:12px}
 #fname{margin-top:8px;font:12px var(--font-mono);color:var(--ink-2);word-break:break-all}
+#batch-status{margin-top:4px;font-size:11.5px;color:var(--ink-3);line-height:1.4;word-break:break-word}
+#batch-status.err{color:var(--err)}
+#batch-status:empty{display:none}
 /* controls */
 .group{display:flex;flex-direction:column;gap:10px}
 .seg{display:grid;grid-template-columns:repeat(5,1fr);border:var(--hairline) solid var(--rule-strong);border-radius:7px;overflow:hidden}
@@ -1069,12 +1093,20 @@ text.n{font-family:var(--font-mono);font-weight:600;fill:#fff;text-anchor:middle
 .hide-lines rect.ln,.hide-blocks rect.bk,.hide-blocks text.bl,.hide-labels text.bl,.hide-order .ord,.hide-order circle.on-n,.hide-order text.n{display:none}
 footer{padding:18px 24px;border-top:var(--hairline) solid var(--rule);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--ink-3)}
 .history{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto}
-.hist-item{border:var(--hairline) solid var(--rule);background:#fff;border-radius:7px;padding:8px 9px;text-align:left;cursor:pointer;font:12px var(--font-body);color:var(--ink-2)}
+.hist-item{border:var(--hairline) solid var(--rule);background:#fff;border-radius:7px;padding:8px 9px;text-align:left;cursor:pointer;font:12px var(--font-body);color:var(--ink-2);display:flex;align-items:flex-start;gap:8px}
 .hist-item:hover{background:var(--surface)}
 .hist-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.hist-item.selected{box-shadow:inset 2px 0 0 var(--accent)}
 .hist-item[draggable="true"]{cursor:grab}
 .hist-item.dragging{opacity:.4}
 .hist-item.drop-target{border-color:var(--accent);background:var(--accent-soft)}
+.hist-check{width:14px;height:14px;margin:2px 0 0;accent-color:var(--accent);flex:none;cursor:pointer}
+.hist-check:disabled{cursor:not-allowed;opacity:.35}
+.hist-main{border:0;background:transparent;padding:0;font:inherit;color:inherit;text-align:left;cursor:pointer;flex:1;min-width:0}
+.history-tools{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hist-all{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-2);cursor:pointer;user-select:none}
+.hist-all input{width:14px;height:14px;margin:0;accent-color:var(--accent)}
+#delete-selected{padding:5px 9px}
 .hist-name{display:block;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hist-meta{display:block;margin-top:3px;font:11px var(--font-mono);color:var(--ink-3)}
 .pager{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -1091,11 +1123,16 @@ footer{padding:18px 24px;border-top:var(--hairline) solid var(--rule);display:fl
 <div class="wrap">
 <aside>
  <div>
-  <div id="drop"><b>拖放 PDF、图片或文档</b><span>PDF、PNG、JPG、DOCX、PPTX、XLSX、HTML、EPUB</span><input id="file" type="file" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.tiff,.tif,.bmp,.pptx,.docx,.xlsx,.html,.htm,.epub" hidden></div>
+  <div id="drop"><b>拖放 PDF、图片或文档</b><span>支持批量添加 · PDF、PNG、JPG、DOCX、PPTX、XLSX、HTML、EPUB</span><input id="file" type="file" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.tiff,.tif,.bmp,.pptx,.docx,.xlsx,.html,.htm,.epub" multiple hidden></div>
   <div id="fname"></div>
+  <div id="batch-status" role="status"></div>
  </div>
  <div class="group"><div class="label">历史记录</div>
-  <div class="hint">排队中的任务可拖动调整顺序</div>
+  <div class="history-tools">
+   <label class="hist-all"><input type="checkbox" id="select-all-tasks">全选</label>
+   <button class="btn-sec danger" id="delete-selected" disabled>批量删除</button>
+  </div>
+  <div class="hint">排队中的任务可拖动调整顺序；转换中的任务完成或手动终止后才可勾选</div>
   <div id="history" class="history"><div class="hint">暂无转换记录</div></div>
  </div>
  <div class="group"><div class="label">转换模式</div>
@@ -1221,6 +1258,7 @@ let mode="auto",activeTask=null,historyTasks=[],stats=[],pollTimer=null,pollSeq=
 let currentPage=1,pageSize=10,windowSeq=0;
 let currentWindowIndices=[],renderedCompleted=new Set();
 let draggingTaskId=null,isDragging=false,justDragged=false;
+let selectedTaskIds=new Set(),uploading=false;
 function syncRightHeight(card){
  const page=card.querySelector('.pageview'),right=card.querySelector('.right');
  if(!page||!right)return;
@@ -1245,9 +1283,14 @@ function applyDisplay(){const o=$('#out');$$('.disp').forEach(i=>o.classList.tog
 $$('.disp').forEach(i=>i.onchange=applyDisplay);applyDisplay();
 
 const drop=$('#drop'),file=$('#file');
-drop.onclick=()=>file.click();file.onchange=()=>file.files[0]&&start(file.files[0]);
+drop.onclick=()=>{if(!uploading)file.click()};
+file.onchange=()=>{const files=[...file.files];file.value='';if(files.length)startFiles(files)};
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');
-drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');e.dataTransfer.files[0]&&start(e.dataTransfer.files[0])};
+drop.ondrop=e=>{
+ e.preventDefault();drop.classList.remove('over');
+ const files=[...(e.dataTransfer&&e.dataTransfer.files||[])];
+ if(files.length)startFiles(files);
+};
 $('#rerun').onclick=retryActiveTask;
 function dlMarkdown(){
  if(!activeTask)return;
@@ -1289,30 +1332,67 @@ fetch('/info').then(r=>r.json()).then(i=>{
 }).catch(()=>setMode('auto')).finally(()=>loadHistory(true));
 setMode('auto');
 
-async function start(f){
- stopPolling();
- $('#fname').textContent=f.name+' · '+(f.size/1024).toFixed(0)+' KB';
- setBanner('run',`正在上传 ${f.name}…`,(f.size/1024).toFixed(0)+' KB',0,true);
+function setBatchStatus(text,isError=false){
+ const el=$('#batch-status');
+ el.textContent=text||'';
+ el.classList.toggle('err',!!isError);
+}
+function errorMessage(err){
+ return err&&err.message?err.message:String(err);
+}
+async function startFiles(files){
+ if(uploading)return;
+ const batch=[...files];
+ if(!batch.length)return;
+ uploading=true;drop.classList.add('busy');file.disabled=true;
+ setBatchStatus(`正在添加 ${batch.length} 个文件…`);
+ const o=opts();
+ const q=new URLSearchParams({
+  mode:o.mode,
+  dpi:String(o.dpi),
+  max_pages:String(Math.max(1,+$('#maxp').value||1000)),
+  page_range:$('#prange').value||'',
+  force_ocr:String(o.force_ocr),
+  use_llm:String(o.use_llm),
+  strip_existing_ocr:String(o.strip_existing_ocr),
+  keep_headers_footers:String(o.keep_headers_footers)
+ });
+ const totalBytes=Math.max(1,batch.reduce((sum,f)=>sum+(f.size||0),0));
+ let uploadedBytes=0;
+ const added=[],failed=[];
  try{
-  const o=opts();
-  const q=new URLSearchParams({
-   mode:o.mode,
-   dpi:String(o.dpi),
-   max_pages:String(Math.max(1,+$('#maxp').value||1000)),
-   page_range:$('#prange').value||'',
-   force_ocr:String(o.force_ocr),
-   use_llm:String(o.use_llm),
-   strip_existing_ocr:String(o.strip_existing_ocr),
-   keep_headers_footers:String(o.keep_headers_footers)
-  });
-  const r=await fetch('/api/tasks?'+q.toString(),{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:await f.arrayBuffer()});
-  const u=await r.json();
-  if(!r.ok||u.error||u.detail)throw new Error(u.error||u.detail||r.statusText);
-  activeTask=u;
-  await loadHistory(true);
-  await selectTask(u.id,1);
- }catch(err){
-  setBanner('err','上传失败：'+(err&&err.message?err.message:String(err)),'',0,false);
+  for(let i=0;i<batch.length;i++){
+   const f=batch[i],pct=Math.round(uploadedBytes*100/totalBytes);
+   $('#fname').textContent=batch.length>1?`${i+1} / ${batch.length} · ${f.name}`:`${f.name} · ${(f.size/1024).toFixed(0)} KB`;
+   setBanner('run',batch.length>1?`正在上传 ${i+1} / ${batch.length}：${f.name}`:`正在上传 ${f.name}…`,`${(f.size/1024).toFixed(0)} KB`,pct,batch.length===1);
+   try{
+    const r=await fetch('/api/tasks?'+q.toString(),{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:await f.arrayBuffer()});
+    const u=await r.json();
+    if(!r.ok||u.error||u.detail)throw new Error(u.error||u.detail||r.statusText);
+    added.push(u);
+   }catch(err){
+    failed.push({name:f.name,error:errorMessage(err)});
+   }
+   uploadedBytes+=f.size||0;
+  }
+  if(added.length){
+   await loadHistory();
+   await selectTask(added[0].id,1);
+   if(batch.length>1)$('#fname').textContent=`已添加 ${added.length} 个任务 · ${added[0].task_name}`;
+  }else if(activeTask){
+   updateTaskBanner(activeTask);
+  }
+  if(failed.length){
+   const details=failed.slice(0,3).map(item=>`${item.name}（${item.error}）`).join('；');
+   setBatchStatus(`成功 ${added.length} 个，失败 ${failed.length} 个：${details}${failed.length>3?'；…':''}`,true);
+   if(!added.length&&!activeTask)setBanner('err','文件添加失败',details,0,false);
+  }else if(batch.length>1){
+   setBatchStatus(`已添加 ${added.length} 个任务`);
+  }else{
+   setBatchStatus('');
+  }
+ }finally{
+  uploading=false;drop.classList.remove('busy');file.disabled=false;
  }
 }
 
@@ -1336,6 +1416,9 @@ function statusLabel(task){
  if(task.status==='completed')return '已完成';
  if(task.status==='failed')return '失败';
  return task.status||'未知';
+}
+function isTaskSelectable(task){
+ return !['running','cancelling'].includes(task.status);
 }
 function fmtDuration(seconds){
  if(seconds==null||!Number.isFinite(seconds)||seconds<0)return '—';
@@ -1398,12 +1481,33 @@ async function loadHistory(autoSelect=false){
 }
 function renderHistory(){
  const el=$('#history');
- if(!historyTasks.length){el.innerHTML='<div class="hint">暂无转换记录</div>';return}
+ if(!historyTasks.length){
+  selectedTaskIds.clear();
+  el.innerHTML='<div class="hint">暂无转换记录</div>';
+  updateSelectionUI();
+  return;
+ }
  const scrollTop=el.scrollTop;
- el.innerHTML=historyTasks.map(t=>`<button class="hist-item ${activeTask&&activeTask.id===t.id?'active':''}" data-id="${esc(t.id)}" data-status="${esc(t.status)}" draggable="${t.status==='queued'?'true':'false'}"><span class="hist-name">${esc(t.task_name)}</span><span class="hist-meta">${esc(statusLabel(t))} · ${t.completed_count||0}/${t.total_selected||0} 页 · 耗时 ${elapsedLabel(t)}</span></button>`).join('');
+ el.innerHTML=historyTasks.map(t=>{
+  const selected=selectedTaskIds.has(t.id),selectable=isTaskSelectable(t);
+  return `<div class="hist-item ${activeTask&&activeTask.id===t.id?'active':''} ${selected?'selected':''}" data-id="${esc(t.id)}" data-status="${esc(t.status)}" draggable="${t.status==='queued'?'true':'false'}">
+   <input class="hist-check" type="checkbox" data-id="${esc(t.id)}" aria-label="选择 ${esc(t.task_name)}" ${selected?'checked':''} ${selectable?'':'disabled'}>
+   <button type="button" class="hist-main"><span class="hist-name">${esc(t.task_name)}</span><span class="hist-meta">${esc(statusLabel(t))} · ${t.completed_count||0}/${t.total_selected||0} 页 · 耗时 ${elapsedLabel(t)}</span></button>
+  </div>`;
+ }).join('');
  el.scrollTop=scrollTop;
+ el.querySelectorAll('.hist-main').forEach(btn=>{
+  btn.onclick=()=>{if(!justDragged)selectTask(btn.closest('.hist-item').dataset.id,1)};
+ });
+ el.querySelectorAll('.hist-check').forEach(cb=>{
+  cb.onclick=e=>e.stopPropagation();
+  cb.onchange=()=>{
+   if(cb.checked)selectedTaskIds.add(cb.dataset.id);
+   else selectedTaskIds.delete(cb.dataset.id);
+   updateSelectionUI();
+  };
+ });
  el.querySelectorAll('.hist-item').forEach(item=>{
-  item.onclick=()=>{if(!justDragged)selectTask(item.dataset.id,1)};
   if(item.dataset.status!=='queued')return;
   item.ondragstart=e=>{
    draggingTaskId=item.dataset.id;isDragging=true;
@@ -1429,6 +1533,31 @@ function renderHistory(){
    await reorderQueuedTasks(draggingTaskId,targetId,before);
   };
  });
+ updateSelectionUI();
+}
+function updateSelectionUI(){
+ const tasksById=new Map(historyTasks.map(t=>[t.id,t]));
+ for(const id of [...selectedTaskIds]){
+  const task=tasksById.get(id);
+  if(!task||!isTaskSelectable(task))selectedTaskIds.delete(id);
+ }
+ $$('.hist-check').forEach(cb=>{
+  const task=tasksById.get(cb.dataset.id);
+  const selectable=!!task&&isTaskSelectable(task);
+  cb.disabled=!selectable;
+  cb.checked=selectedTaskIds.has(cb.dataset.id);
+  const item=cb.closest('.hist-item');
+  if(item)item.classList.toggle('selected',cb.checked);
+ });
+ const eligible=historyTasks.filter(isTaskSelectable);
+ const selected=eligible.filter(t=>selectedTaskIds.has(t.id)).length;
+ const selectAll=$('#select-all-tasks');
+ selectAll.disabled=eligible.length===0;
+ selectAll.checked=eligible.length>0&&selected===eligible.length;
+ selectAll.indeterminate=selected>0&&selected<eligible.length;
+ const deleteBtn=$('#delete-selected');
+ deleteBtn.disabled=selected===0;
+ deleteBtn.textContent=selected?`批量删除 (${selected})`:'批量删除';
 }
 async function reorderQueuedTasks(dragId,targetId,before){
  const queued=historyTasks.filter(t=>t.status==='queued').map(t=>t.id);
@@ -1508,7 +1637,7 @@ async function loadPageWindow(id,page){
  }else{
   completed.forEach(item=>{render(item.result);stats.push(item.result.timings||{});});
  }
- updateTaskBanner(activeTask);
+ if(!uploading)updateTaskBanner(activeTask);
  summary();
 }
 function pollActiveTask(){
@@ -1523,7 +1652,7 @@ function pollActiveTask(){
     apiJson('/api/tasks')
    ]);
    activeTask=task;historyTasks=tasks;
-   updateTaskBanner(task);
+   if(!uploading)updateTaskBanner(task);
    if(!isDragging)renderHistory();
    const hasNewPage=(task.completed_pages||[]).some(
     page=>currentWindowIndices.includes(page)&&!renderedCompleted.has(page)
@@ -1581,25 +1710,58 @@ async function cancelActiveTask(){
   setBanner('err','终止任务失败：'+err.message,'',0,false);
  }
 }
+function clearActiveTaskView(){
+ stopPolling();windowSeq++;
+ if(activeTask)localStorage.removeItem('marker_page_'+activeTask.id);
+ localStorage.removeItem('marker_active_task');
+ activeTask=null;currentWindowIndices=[];renderedCompleted=new Set();
+ $('#out').innerHTML='<div class="empty"><h2>转换文档</h2>拖放 PDF、图片或 Office 文档。转换结果会按页分页展示，历史任务可随时恢复。</div>';
+ $('#pager').hidden=true;$('#pbanner').hidden=true;
+ $('#status').textContent='';$('#stats').innerHTML='';$('#fname').textContent='';
+ $('#page-info').textContent='';$('#page-summary').textContent='';
+ $('#delete-task').hidden=true;
+ $('#rerun').hidden=true;$('#save-options').hidden=true;
+ $('#banner-cancel').hidden=true;$('#dl-md').hidden=true;
+}
 async function deleteActiveTask(){
  if(!activeTask)return;
  const id=activeTask.id,name=activeTask.task_name;
  if(!confirm(`确定删除任务“${name}”？\n将删除输入文件、转换结果和历史记录。`))return;
  try{
   await apiJson('/api/tasks/'+encodeURIComponent(id),{method:'DELETE'});
-  stopPolling();
-  localStorage.removeItem('marker_active_task');
-  localStorage.removeItem('marker_page_'+id);
-  activeTask=null;currentWindowIndices=[];renderedCompleted=new Set();
-  $('#out').innerHTML='<div class="empty"><h2>转换文档</h2>拖放 PDF、图片或 Office 文档。转换结果会按页分页展示，历史任务可随时恢复。</div>';
-  $('#pager').hidden=true;$('#pbanner').hidden=true;
-  $('#status').textContent='';$('#stats').innerHTML='';$('#fname').textContent='';
-  $('#delete-task').hidden=true;
-  $('#rerun').hidden=true;$('#save-options').hidden=true;
-  $('#banner-cancel').hidden=true;$('#dl-md').hidden=true;
+  clearActiveTaskView();
   await loadHistory(true);
  }catch(err){
   setBanner('err','删除任务失败：'+err.message,'',0,false);
+ }
+}
+async function deleteSelectedTasks(){
+ const ids=[...selectedTaskIds];
+ if(!ids.length)return;
+ if(!confirm(`确定删除已选的 ${ids.length} 个任务？\n将删除输入文件、转换结果和历史记录。`))return;
+ const activeDeleted=!!(activeTask&&ids.includes(activeTask.id));
+ const button=$('#delete-selected');
+ button.disabled=true;button.textContent='正在删除…';
+ try{
+  const result=await apiJson('/api/tasks',{
+   method:'DELETE',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({task_ids:ids})
+  });
+  ids.forEach(id=>localStorage.removeItem('marker_page_'+id));
+  selectedTaskIds.clear();
+  if(activeDeleted){
+   clearActiveTaskView();
+   await loadHistory(true);
+  }else{
+   await loadHistory();
+  }
+  setBatchStatus(`已删除 ${(result.deleted_ids||ids).length} 个任务`);
+ }catch(err){
+  setBatchStatus('批量删除失败：'+err.message,true);
+  setBanner('err','批量删除失败：'+err.message,'',0,false);
+  await loadHistory();
+ }finally{
+  updateSelectionUI();
  }
 }
 $('#prev-page').onclick=()=>activeTask&&loadPageWindow(activeTask.id,currentPage-1);
@@ -1607,6 +1769,12 @@ $('#next-page').onclick=()=>activeTask&&loadPageWindow(activeTask.id,currentPage
 $('#banner-cancel').onclick=cancelActiveTask;
 $('#save-options').onclick=saveQueuedOptions;
 $('#delete-task').onclick=deleteActiveTask;
+$('#select-all-tasks').onchange=e=>{
+ if(e.target.checked)historyTasks.filter(isTaskSelectable).forEach(t=>selectedTaskIds.add(t.id));
+ else selectedTaskIds.clear();
+ updateSelectionUI();
+};
+$('#delete-selected').onclick=deleteSelectedTasks;
 
 function summary(){
  const el=$('#stats');if(!stats.length){el.innerHTML='';return}

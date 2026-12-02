@@ -136,7 +136,7 @@ First, some configuration:
 
 ## Interactive Viewer App
 
-Marker includes a built-in interactive web viewer (no extra dependencies required) that lets you drop in PDFs, images, or Office documents and inspect layout blocks, reading order, text lines, stage timings, and rendered Markdown, HTML, Chunks, and JSON page by page across all conversion modes (`no_ocr`, `fast`, `balanced`, `vllm`). Run it with:
+Marker includes a built-in interactive web viewer (no extra dependencies required) that lets you drop in one or more PDFs, images, or Office documents and inspect layout blocks, reading order, text lines, stage timings, and rendered Markdown, HTML, Chunks, and JSON page by page across all conversion modes (`no_ocr`, `fast`, `balanced`, `vllm`). Run it with:
 
 ```shell
 marker_gui --port 8000
@@ -151,7 +151,9 @@ WebUI tasks use timestamped task names (see below).
 The WebUI uses a Chinese interface and a persistent single-worker task queue. Uploaded files
 are kept in `inputs/`, task history and resumable progress are stored in `history/`, and page
 results are displayed with server-side pagination so large PDFs do not load every page into
-the browser at once.
+the browser at once. Multiple files can be selected or dropped together, and the history list
+supports checkbox selection, select-all, and bulk deletion for tasks that are not currently
+running or stopping.
 
 ## Convert a single file
 
